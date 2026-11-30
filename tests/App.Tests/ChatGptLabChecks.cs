@@ -41,6 +41,7 @@ internal static class ChatGptLabChecks
         });
         string jwt = Sign(id, DateTime.UtcNow.AddMinutes(5));
         var calls = new List<string>();
+        bool rotateRefresh = true;
         using var http = new HttpClient(new MockHttp(async (request, ct) =>
         {
             var uri = request.RequestUri!;
@@ -74,6 +75,8 @@ internal static class ChatGptLabChecks
             }
             Require(form["grant_type"] == "refresh_token" && form["refresh_token"] == "synthetic-refresh" && !form.ContainsKey("scope"),
                 "Refresh carries the issued client, rotating credential and existing grant");
+            if (!rotateRefresh)
+                return MockHttp.Reply("""{"access_token":"synthetic-access","token_type":"Bearer","expires_in":3600}""");
             return MockHttp.Reply("""{"access_token":"synthetic-access","refresh_token":"synthetic-rotated","token_type":"Bearer","expires_in":3600}""");
         }));
         var client = new ChatGptPlanClient(http, TimeProvider.System);
@@ -90,7 +93,11 @@ internal static class ChatGptLabChecks
             }
             catch (AppFault fault) when (fault.Code == "chatgpt_identity_invalid") { }
         }
-        var fresh = await client.RefreshAsync(id, tokens, default);
+        rotateRefresh = false;
+        var retained = await client.RefreshAsync(id, tokens, default);
+        Require(retained.Refresh == tokens.Refresh && retained.PlanAllowed, "Keep the existing refresh token and scopes when neither is reissued");
+        rotateRefresh = true;
+        var fresh = await client.RefreshAsync(id, retained, default);
         Require(fresh.Refresh == "synthetic-rotated" && fresh.PlanAllowed, "Rotating refresh retains permissions if scope is not reissued");
         Require((await client.ModelsAsync(fresh.Access, default)).Single().Id == "fixture-web", "Only list-visible account models are exposed");
         Require(await client.RevokeAsync(id, fresh.Refresh!, default) && calls.All(url => !url.Contains("synthetic", StringComparison.Ordinal)),
@@ -256,9 +263,8 @@ internal static class ChatGptLabChecks
                 result.Post.Sections[3].SourceUrls.Single() == acceptedUrl && result.Sources.Single().Url == acceptedUrl
                 : result.Post is null && result.Sources.Length == 0), $"Publish only complete referenced opinions, mode={mode}");
             if (mode == "native_citation") Require(result.Sources.Single().Title == "Цитата веб-поиска", "Use the native citation title");
-            if (expected is not null)
-                Require(result.RequestId == "req_fixture" && result.UpstreamStatus == (mode == "schema_error" ? 400 : 200),
-                    "Failure carries safe OpenAI diagnostics without response bodies");
+            Require(result.RequestId == "req_fixture" && result.UpstreamStatus == (mode == "schema_error" ? 400 : 200),
+                "Completed and failed reviews carry safe primary request diagnostics");
             if (mode is "ok" or "broken_format" or "wrong_source")
                 Require(result.Output == new AiOutputPreview(payload, false, false), "Keep the model text even when the post is rejected");
             if (mode == "truncated") Require(result.Output == new AiOutputPreview("partial", true, false), "Show text received before an interrupted stream");
@@ -345,6 +351,7 @@ internal static class ChatGptLabChecks
         var supported = await Score(project, market, proposed);
         Require(supported.Post?.Verdict is { Classification: "likely_inactive", Confidence: "medium" } && supported.Decision?.Action == "sell",
             "Two dated critical signals across publishers permit likely inactive; two blocks cannot be high confidence");
+        Require(supported.RequestId == "req_fixture", "A successful countercheck preserves the primary request ID");
         foreach (var unsupported in new[]
         {
             await Score(project, Gap("markets"), proposed),

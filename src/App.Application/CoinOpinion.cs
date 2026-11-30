@@ -205,18 +205,18 @@ public static partial class CoinOpinion
         }
         else screened = BoundVerdict(screened, day, coinId);
         var matchedSources = referenced.Select(url => sources[url]).ToArray();
-        if (gaps.Length > 0)
-            return new(screened, matchedSources, null, RequestId: requestId, UpstreamStatus: result.UpstreamStatus, Output: result.OutputPreview,
-                TerminalState: result.TerminalState, UnverifiedBlocks: gaps);
+        var outcome = new OpinionOutcome(screened, matchedSources, null, RequestId: requestId,
+            UpstreamStatus: result.UpstreamStatus, Output: result.OutputPreview, TerminalState: result.TerminalState);
+        if (gaps.Length > 0) return outcome with { UnverifiedBlocks = gaps };
 
         var decision = Decide(screened, day);
-        if (decision.Action is not ("sell" or "add")) return new(screened, matchedSources, null, Output: result.OutputPreview, Decision: decision);
+        if (decision.Action is not ("sell" or "add")) return outcome with { Decision = decision };
         var (review, retryAt) = await ReviewAsync(provider, model, effort, coinId, asOf, screened, decision.Action, ct);
         if (review.Status != "supported")
             decision = new("no_signal", review.Status == "not_supported"
                 ? "Повторный поиск не подтвердил основания для изменения позиции."
                 : "Проверку оснований не удалось завершить. Изменение позиции не предлагается.");
-        return new(screened, matchedSources, null, RetryAt: retryAt, Output: result.OutputPreview, Decision: decision, Review: review);
+        return outcome with { RetryAt = retryAt, Decision = decision, Review = review };
     }
 
     private static Dictionary<string, AiSource> SearchSources(AiReceipt receipt)

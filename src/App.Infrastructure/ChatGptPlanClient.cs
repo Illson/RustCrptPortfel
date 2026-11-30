@@ -41,7 +41,7 @@ public sealed class ChatGptPlanClient(HttpClient http, TimeProvider clock)
         TokenAsync(new()
         {
             ["grant_type"] = "refresh_token", ["client_id"] = client, ["refresh_token"] = previous.Refresh!, ["resource"] = Resource,
-        }, previous.Scopes, ct);
+        }, previous, ct);
 
     public async Task<ChatGptIdentity> ValidateIdentityAsync(string jwt, string client, string nonce, CancellationToken ct)
     {
@@ -112,7 +112,7 @@ public sealed class ChatGptPlanClient(HttpClient http, TimeProvider clock)
         return false;
     }
 
-    private async Task<ChatGptTokens> TokenAsync(Dictionary<string, string> form, string[]? previousScopes, CancellationToken ct)
+    private async Task<ChatGptTokens> TokenAsync(Dictionary<string, string> form, ChatGptTokens? previous, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, TokenEndpoint) { Content = new FormUrlEncodedContent(form) };
         using var reply = await ReadAsync(request, ct);
@@ -122,9 +122,15 @@ public sealed class ChatGptPlanClient(HttpClient http, TimeProvider clock)
             Property(root, "expires_in") is not { ValueKind: JsonValueKind.Number } lifespan || !lifespan.TryGetInt32(out int seconds) ||
             seconds is < 1 or > 86400)
             throw InvalidReply();
-        string[] scopes = Text(root, "scope")?.Split(' ', StringSplitOptions.RemoveEmptyEntries) ?? previousScopes ?? [];
-        string? refresh = Text(root, "refresh_token");
-        if (refresh?.Length > 24576 || (scopes.Contains("offline_access", StringComparer.Ordinal) && string.IsNullOrEmpty(refresh)))
+        string[] scopes = Text(root, "scope")?.Split(' ', StringSplitOptions.RemoveEmptyEntries) ?? previous?.Scopes ?? [];
+        var refreshField = Property(root, "refresh_token");
+        string? refresh = refreshField.ValueKind switch
+        {
+            JsonValueKind.Undefined => previous?.Refresh,
+            JsonValueKind.String => refreshField.GetString(),
+            _ => throw InvalidReply(),
+        };
+        if (refresh is { Length: 0 or > 24576 } || (scopes.Contains("offline_access", StringComparer.Ordinal) && refresh is null))
             throw InvalidReply();
         return new(access, refresh, Text(root, "id_token"), scopes, clock.GetUtcNow().AddSeconds(seconds));
     }
